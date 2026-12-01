@@ -13,13 +13,14 @@ on:
         default: ''
         type: string
       eevee_dylib_url:
-        description: 'HTTPS URL of EeveeSpotify.dylib rebuilt from these sources; required for packaging'
+        description: 'HTTPS URL of EeveeSpotify.dylib or a GitHub Actions artifact containing its .deb; required for packaging'
         required: false
         default: ''
         type: string
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   validate:
@@ -68,11 +69,29 @@ jobs:
         env:
           SOURCE_IPA_URL: ${{ inputs.ipa_url }}
           EEVEE_DYLIB_URL: ${{ inputs.eevee_dylib_url }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           case "$SOURCE_IPA_URL" in https://*) ;; *) exit 1 ;; esac
           case "$EEVEE_DYLIB_URL" in https://*) ;; *) echo 'A current Eevee library is required'; exit 1 ;; esac
           curl --proto '=https' --proto-redir '=https' --location --fail "$SOURCE_IPA_URL" --output "$RUNNER_TEMP/source.ipa"
-          curl --proto '=https' --proto-redir '=https' --location --fail "$EEVEE_DYLIB_URL" --output "$RUNNER_TEMP/EeveeSpotify.dylib"
+          if [[ "$EEVEE_DYLIB_URL" == "https://github.com/${GITHUB_REPOSITORY}/actions/runs/"*"/artifacts/"* ]]; then
+            ARTIFACT_ID="${EEVEE_DYLIB_URL##*/}"
+            [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo 'Invalid GitHub Actions artifact URL'; exit 1; }
+            brew install dpkg
+            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip" \
+              --header 'Accept: application/vnd.github+json' \
+              > "$RUNNER_TEMP/eevee-artifact.zip"
+            mkdir -p "$RUNNER_TEMP/eevee-artifact"
+            unzip -q "$RUNNER_TEMP/eevee-artifact.zip" -d "$RUNNER_TEMP/eevee-artifact"
+            DEB_PATH="$(find "$RUNNER_TEMP/eevee-artifact" -type f -name 'com.eevee.spotify_*.deb' -print -quit)"
+            [ -n "$DEB_PATH" ] || { echo 'No Eevee package found in GitHub Actions artifact'; exit 1; }
+            dpkg-deb --extract "$DEB_PATH" "$RUNNER_TEMP/eevee-extracted"
+            DYLIB_PATH="$(find "$RUNNER_TEMP/eevee-extracted" -type f -name EeveeSpotify.dylib -print -quit)"
+            [ -n "$DYLIB_PATH" ] || { echo 'EeveeSpotify.dylib not found in package'; exit 1; }
+            cp "$DYLIB_PATH" "$RUNNER_TEMP/EeveeSpotify.dylib"
+          else
+            curl --proto '=https' --proto-redir '=https' --location --fail "$EEVEE_DYLIB_URL" --output "$RUNNER_TEMP/EeveeSpotify.dylib"
+          fi
           mkdir -p outputs/ci-package
           python3 NativeDownloads/tools/build_eevee_9192.py "$RUNNER_TEMP/source.ipa" --eevee-dylib "$RUNNER_TEMP/EeveeSpotify.dylib" --output outputs/ci-package/Spotify-9.2.0-EeveeSpotify-Pixie-v1.4.ipa > outputs/ci-package/build-report.json
       - uses: actions/upload-artifact@v4
